@@ -1,5 +1,6 @@
 package org.dwbn.drmkit
 
+import android.os.SystemClock
 import androidx.media3.common.DrmInitData
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.drm.ExoMediaDrm
@@ -9,6 +10,7 @@ import java.util.HashMap
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -28,7 +30,9 @@ class WidevineSession @JvmOverloads constructor(
      *
      * [tokenUrl], [licenseUrl], and [heartbeatUrl] must be absolute; drm-kit does not invent
      * `/api/v2`. [authorization] returns the current SSO access token and is read on every
-     * request, so a host refresh reaches long sessions (drm-kit does not refresh it itself).
+     * request, so a host refresh reaches long sessions. [refreshAuthorization] runs once, blocking
+     * on a background thread, when the API answers 401: return a newer access token to retry the
+     * request, or null when there is none (the session then ends with `expired`).
      */
     data class Config(
         val tokenUrl: String,
@@ -37,6 +41,7 @@ class WidevineSession @JvmOverloads constructor(
         val playbackSessionId: String,
         val renewalCredential: String,
         val authorization: () -> String,
+        val refreshAuthorization: () -> String?,
         val streamLimit: StreamLimit,
     )
 
@@ -44,12 +49,16 @@ class WidevineSession @JvmOverloads constructor(
         fun onError(error: DrmPlaybackError)
     }
 
-    fun interface TaskScheduler {
+    interface TaskScheduler {
         fun scheduleAtFixedRate(
             initialDelaySeconds: Long,
             periodSeconds: Long,
             command: Runnable,
         ): ScheduledFuture<*>
+
+        /** Runs [command] once, off the caller's thread. */
+        fun execute(command: Runnable)
+
         fun shutdown() {}
     }
 
@@ -64,6 +73,14 @@ class WidevineSession @JvmOverloads constructor(
             command: Runnable,
         ): ScheduledFuture<*> =
             executor.scheduleAtFixedRate(command, initialDelaySeconds, periodSeconds, TimeUnit.SECONDS)
+
+        override fun execute(command: Runnable) {
+            try {
+                executor.execute(command)
+            } catch (_: RejectedExecutionException) {
+                // Released between the caller's check and this call.
+            }
+        }
 
         override fun shutdown() {
             executor.shutdownNow()
@@ -137,6 +154,14 @@ class WidevineSession @JvmOverloads constructor(
     private val trackedSessions = CopyOnWriteArrayList<TrackedCdmSession>()
     private val renewing = AtomicBoolean(false)
     private val scheduled = mutableListOf<ScheduledFuture<*>>()
+    private val paused = AtomicBoolean(false)
+
+    /** Last licence or heartbeat the server accepted (or [start]). */
+    @Volatile
+    private var lastContactAtMs: Long? = null
+
+    /** Test seam. Keeps counting while the device sleeps. */
+    internal var elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() }
 
     val licenseUrl: String get() = config.licenseUrl
 
@@ -158,6 +183,7 @@ class WidevineSession @JvmOverloads constructor(
         if (released.get()) return
         synchronized(scheduled) {
             if (scheduled.isNotEmpty()) return
+            if (lastContactAtMs == null) markContact()
             when (config.streamLimit.mode) {
                 StreamLimit.MODE_NONE -> Unit
                 StreamLimit.MODE_AXINOM_CSL, StreamLimit.MODE_LONG_LICENSE -> {
@@ -179,6 +205,46 @@ class WidevineSession @JvmOverloads constructor(
                 else -> report(DrmPlaybackError.unknown)
             }
         }
+    }
+
+    /**
+     * Reports whether the player plays (buffering counts as playing). Safe to call repeatedly.
+     *
+     * Renewals go on during a pause: ExoPlayer fails with a DRM error when it resumes on an expired
+     * key. The timers do not run while the process is frozen, so a play after a pause renews at once
+     * when the last contact is too old.
+     */
+    fun setPlaying(playing: Boolean) {
+        if (!playing) {
+            paused.set(true)
+            return
+        }
+        if (!paused.compareAndSet(true, false) || released.get()) return
+        val maxAgeSeconds = maxContactAgeSeconds() ?: return
+        val last = lastContactAtMs ?: return
+        if (elapsedRealtimeMs() - last < TimeUnit.SECONDS.toMillis(maxAgeSeconds)) return
+        scheduler.execute(
+            if (config.streamLimit.mode == StreamLimit.MODE_APP_HEARTBEAT) {
+                Runnable { heartbeatOnTimer() }
+            } else {
+                Runnable { renewOnTimer() }
+            },
+        )
+    }
+
+    /** Age of the last contact from which a resumed player must renew at once; null without timers. */
+    private fun maxContactAgeSeconds(): Long? {
+        val limit = config.streamLimit
+        return when (limit.mode) {
+            StreamLimit.MODE_AXINOM_CSL, StreamLimit.MODE_LONG_LICENSE ->
+                limit.renewalIntervalSeconds.toLong().takeIf { it > 0 }?.let(::firstRenewalDelaySeconds)
+            StreamLimit.MODE_APP_HEARTBEAT -> limit.heartbeatIntervalSeconds.toLong().takeIf { it > 0 }
+            else -> null
+        }
+    }
+
+    internal fun markContact() {
+        lastContactAtMs = elapsedRealtimeMs()
     }
 
     fun release() {
@@ -262,6 +328,7 @@ class WidevineSession @JvmOverloads constructor(
         try {
             val token = client.fetchToken(DrmIdentifiers.toHex(kid))
             val license = client.acquireLicense(challenge, token)
+            markContact()
             licenseSink?.invoke(license)
             if (session != null) {
                 session.drm.provideKeyResponse(session.sessionId, license)
@@ -277,6 +344,7 @@ class WidevineSession @JvmOverloads constructor(
         if (released.get()) return
         try {
             client.heartbeat()
+            markContact()
         } catch (e: DrmKitException) {
             report(e.error)
         } catch (_: Exception) {

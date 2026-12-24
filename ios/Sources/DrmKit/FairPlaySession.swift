@@ -17,7 +17,9 @@ protocol FairPlayKeyRequest: AnyObject {
 /// (KID from the request's `skd://` identifier), POSTs the SPC to the FairPlay license URL with
 /// `X-AxDRM-Message` and hands the CKC back to AVFoundation. `start()` runs the stream-limit timers:
 /// `axinom_csl` / `long_license` renew via `renewExpiringResponseData` (first at 70% of the
-/// interval), `app_heartbeat` POSTs the heartbeat, `none` schedules nothing.
+/// interval), `app_heartbeat` POSTs the heartbeat, `none` schedules nothing. The host reports play
+/// and pause through `setPlaying(_:)`: the timers skip their work after `pauseGraceSeconds` of pause,
+/// and the next play renews at once when the last contact is too old.
 ///
 /// Terminal errors (`blockedByStreamLimit`, `notEntitled`, `expired`) reach `onError` once, then the
 /// session releases itself. `onError` is called on an arbitrary queue.
@@ -34,6 +36,8 @@ public final class FairPlaySession: NSObject {
     /// Host-built playback endpoints and credentials (as Android `WidevineSession.Config`, plus the
     /// certificate URL). All URLs must be absolute; drm-kit does not invent `/api/v2`.
     /// `authorization` returns the current SSO access token and is read on every request.
+    /// `refreshAuthorization` runs once when the API answers 401: return a newer access token to
+    /// retry the request, or nil when there is none (the session then ends with `expired`).
     public struct Config {
         public let tokenUrl: String
         public let licenseUrl: String
@@ -42,6 +46,7 @@ public final class FairPlaySession: NSObject {
         public let playbackSessionId: String
         public let renewalCredential: String
         public let authorization: () -> String
+        public let refreshAuthorization: () async -> String?
         public let streamLimit: StreamLimit
         public let contentIdentifierForm: ContentIdentifierForm
 
@@ -53,6 +58,7 @@ public final class FairPlaySession: NSObject {
             playbackSessionId: String,
             renewalCredential: String,
             authorization: @escaping () -> String,
+            refreshAuthorization: @escaping () async -> String?,
             streamLimit: StreamLimit,
             contentIdentifierForm: ContentIdentifierForm = .keyUri
         ) {
@@ -63,10 +69,14 @@ public final class FairPlaySession: NSObject {
             self.playbackSessionId = playbackSessionId
             self.renewalCredential = renewalCredential
             self.authorization = authorization
+            self.refreshAuthorization = refreshAuthorization
             self.streamLimit = streamLimit
             self.contentIdentifierForm = contentIdentifierForm
         }
     }
+
+    /// Pause length after which the stream-limit timers stop contacting the servers.
+    public static let pauseGraceSeconds = 600
 
     public let config: Config
     public let client: FairPlayLicenseClient
@@ -84,9 +94,14 @@ public final class FairPlaySession: NSObject {
     private var inFlight: Set<String> = []
     private var identifiers: [String] = []
     private var keySession: AVContentKeySession?
+    private var pausedAt: TimeInterval?
+    /// Last licence or heartbeat the server accepted (or `start()`).
+    private var lastContactAt: TimeInterval?
 
     /// Test seam: how a renewal is triggered. Default: `renewExpiringResponseData(for:)`.
     var renewer: ((FairPlayKeyRequest) -> Void)?
+    /// Test seam. Keeps counting while the device sleeps, unlike `ProcessInfo.systemUptime`.
+    var now: () -> TimeInterval = { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000 }
 
     public init(
         config: Config,
@@ -137,6 +152,7 @@ public final class FairPlaySession: NSObject {
             lock.unlock()
             return
         }
+        lastContactAt = lastContactAt ?? now()
         let limit = config.streamLimit
         var unknownMode = false
         switch limit.mode {
@@ -168,6 +184,27 @@ public final class FairPlaySession: NSObject {
         lock.unlock()
         if unknownMode {
             report(.unknown)
+        }
+    }
+
+    /// Reports whether the player plays (buffering counts as playing). Safe to call repeatedly.
+    public func setPlaying(_ playing: Bool) {
+        let contactNow: Bool = withLock {
+            guard !released else { return false }
+            guard playing else {
+                pausedAt = pausedAt ?? now()
+                return false
+            }
+            guard pausedAt != nil else { return false }
+            pausedAt = nil
+            guard let maxAge = maxContactAgeSeconds, let lastContactAt else { return false }
+            return now() - lastContactAt >= TimeInterval(maxAge)
+        }
+        guard contactNow else { return }
+        if config.streamLimit.mode == StreamLimit.modeAppHeartbeat {
+            Task { await heartbeatOnTimer() }
+        } else {
+            renewOnTimer()
         }
     }
 
@@ -233,6 +270,7 @@ public final class FairPlaySession: NSObject {
             let accepted: Bool = withLock {
                 guard !released else { return false }
                 answered[identifier] = request
+                lastContactAt = now()
                 return true
             }
             guard accepted else {
@@ -274,7 +312,7 @@ public final class FairPlaySession: NSObject {
 
     func renewOnTimer() {
         let requests: [FairPlayKeyRequest] = withLock {
-            guard !released else { return [] }
+            guard !released, !pausedBeyondGrace else { return [] }
             return answered.filter { !inFlight.contains($0.key) }.map(\.value)
         }
         for request in requests {
@@ -287,9 +325,10 @@ public final class FairPlaySession: NSObject {
     }
 
     func heartbeatOnTimer() async {
-        guard !isReleased else { return }
+        guard withLock({ !released && !pausedBeyondGrace }) else { return }
         do {
             try await client.heartbeat()
+            withLock { lastContactAt = now() }
         } catch {
             report((error as? DrmPlaybackError) ?? .unknown)
         }
@@ -323,6 +362,25 @@ public final class FairPlaySession: NSObject {
             return max(periodSeconds, 1)
         }
         return max(periodSeconds * 7 / 10, 1)
+    }
+
+    /// Call with `lock` held.
+    private var pausedBeyondGrace: Bool {
+        guard let pausedAt else { return false }
+        return now() - pausedAt >= TimeInterval(Self.pauseGraceSeconds)
+    }
+
+    /// Age of the last contact from which a resumed player must renew at once; nil without timers.
+    private var maxContactAgeSeconds: Int? {
+        let limit = config.streamLimit
+        switch limit.mode {
+        case StreamLimit.modeAxinomCsl, StreamLimit.modeLongLicense:
+            return limit.renewalIntervalSeconds > 0 ? Self.firstRenewalDelaySeconds(limit.renewalIntervalSeconds) : nil
+        case StreamLimit.modeAppHeartbeat:
+            return limit.heartbeatIntervalSeconds > 0 ? limit.heartbeatIntervalSeconds : nil
+        default:
+            return nil
+        }
     }
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {

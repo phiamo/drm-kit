@@ -88,6 +88,7 @@ final class PilotModel: ObservableObject {
             playbackSessionId: descriptor.playbackSessionId,
             renewalCredential: descriptor.renewalCredential,
             authorization: { bearerValue },
+            refreshAuthorization: { nil },
             streamLimit: StreamLimit(
                 mode: descriptor.streamLimit.mode,
                 renewalIntervalSeconds: descriptor.streamLimit.renewalIntervalSeconds,
