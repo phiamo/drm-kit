@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class WidevineSessionTest {
     private lateinit var server: MockWebServer
     private val errors = mutableListOf<DrmPlaybackError>()
+    private var nowMs = 0L
 
     @Before
     fun setUp() {
@@ -396,6 +397,86 @@ class WidevineSessionTest {
     }
 
     @Test
+    fun token401IsRetriedOnceWithTheRefreshedAccessToken() {
+        server.enqueue(MockResponse().setResponseCode(401))
+        enqueueToken("token")
+        enqueueLicense("lic")
+        var refreshes = 0
+        val session = session(StreamLimit(StreamLimit.MODE_NONE, 300, 0)) {
+            refreshes++
+            "refreshed"
+        }
+        session.createMediaDrmCallback()
+            .executeKeyRequest(C.WIDEVINE_UUID, keyRequest(widevineKeyIdProtobuf(VECTOR_KID)))
+        assertEquals("Bearer access-token", server.takeRequest().getHeader("Authorization"))
+        assertEquals("Bearer refreshed", server.takeRequest().getHeader("Authorization"))
+        assertEquals(1, refreshes)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun token401IsExpiredWhenTheRefreshedTokenIsRejectedOrUnchanged() {
+        for ((refreshed, requests) in listOf("refreshed" to 2, "access-token" to 1, "" to 1)) {
+            errors.clear()
+            val before = server.requestCount
+            repeat(requests) { server.enqueue(MockResponse().setResponseCode(401)) }
+            val scheduler = FakeScheduler()
+            session(StreamLimit(StreamLimit.MODE_APP_HEARTBEAT, 0, 1), scheduler) { refreshed }.start()
+            scheduler.runPending()
+            assertEquals(listOf(DrmPlaybackError.expired), errors)
+            assertEquals(requests, server.requestCount - before)
+        }
+    }
+
+    @Test
+    fun playAfterPauseRenewsAtOnceOnlyWhenTheLicenceIsOld() {
+        repeat(2) {
+            enqueueToken("token")
+            enqueueLicense("lic")
+        }
+        val session = session(StreamLimit(StreamLimit.MODE_AXINOM_CSL, 300, 0))
+        session.start()
+        session.createMediaDrmCallback()
+            .executeKeyRequest(C.WIDEVINE_UUID, keyRequest(widevineKeyIdProtobuf(VECTOR_KID)))
+        assertEquals(2, server.requestCount)
+
+        session.setPlaying(false)
+        nowMs = 209_000
+        session.setPlaying(true)
+        assertEquals(2, server.requestCount)
+
+        session.setPlaying(false)
+        nowMs = 210_000
+        session.setPlaying(true)
+        assertEquals(4, server.requestCount)
+        session.setPlaying(true)
+        assertEquals(4, server.requestCount)
+
+        session.setPlaying(false)
+        session.release()
+        nowMs = 900_000
+        session.setPlaying(true)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun renewalGoesOnDuringALongPause() {
+        repeat(2) {
+            enqueueToken("token")
+            enqueueLicense("lic")
+        }
+        val scheduler = FakeScheduler()
+        val session = session(StreamLimit(StreamLimit.MODE_AXINOM_CSL, 300, 0), scheduler)
+        session.start()
+        session.createMediaDrmCallback()
+            .executeKeyRequest(C.WIDEVINE_UUID, keyRequest(widevineKeyIdProtobuf(VECTOR_KID)))
+        session.setPlaying(false)
+        nowMs = 3_600_000
+        scheduler.runPending()
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
     fun firstRenewalDelayIsBeforeConfiguredPeriod() {
         assertEquals(210L, WidevineSession.firstRenewalDelaySeconds(300))
         assertEquals(4L, WidevineSession.firstRenewalDelaySeconds(7))
@@ -406,6 +487,7 @@ class WidevineSessionTest {
         streamLimit: StreamLimit,
         scheduler: FakeScheduler = FakeScheduler(),
         licenseSink: ((ByteArray) -> Unit)? = null,
+        refreshAuthorization: () -> String? = { null },
     ): WidevineSession {
         val config = WidevineSession.Config(
             tokenUrl = server.url("/drm-token").toString(),
@@ -414,6 +496,7 @@ class WidevineSessionTest {
             playbackSessionId = "sess-1",
             renewalCredential = "renew-cred",
             authorization = { "access-token" },
+            refreshAuthorization = refreshAuthorization,
             streamLimit = streamLimit,
         )
         return WidevineSession(
@@ -422,7 +505,7 @@ class WidevineSessionTest {
             scheduler = scheduler,
             onError = { error -> errors += error },
             licenseSink = licenseSink,
-        )
+        ).apply { elapsedRealtimeMs = { nowMs } }
     }
 
     private fun enqueueToken(token: String) {
@@ -517,6 +600,8 @@ internal class FakeScheduler : WidevineSession.TaskScheduler {
         futures += handle
         return handle
     }
+
+    override fun execute(command: Runnable) = command.run()
 
     fun runPending() {
         commands.indices.forEach { index ->

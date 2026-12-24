@@ -79,9 +79,7 @@ public final class FairPlayLicenseClient {
         guard let tokenUrl = components.url else { throw DrmPlaybackError.unknown }
         var request = URLRequest(url: tokenUrl)
         request.httpMethod = "GET"
-        request.setValue(Self.bearer(config.authorization()), forHTTPHeaderField: Self.headerAuthorization)
-        request.setValue(config.renewalCredential, forHTTPHeaderField: Self.headerRenewalCredential)
-        let body = try await execute(request, kind: .token)
+        let body = try await executeAuthorized(request, kind: .token)
         guard let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let token = json["token"] as? String, !token.isEmpty else {
             throw DrmPlaybackError.unknown
@@ -105,9 +103,26 @@ public final class FairPlayLicenseClient {
         var request = URLRequest(url: try url(config.heartbeatUrl))
         request.httpMethod = "POST"
         request.httpBody = Data()
-        request.setValue(Self.bearer(config.authorization()), forHTTPHeaderField: Self.headerAuthorization)
-        request.setValue(config.renewalCredential, forHTTPHeaderField: Self.headerRenewalCredential)
-        _ = try await execute(request, kind: .heartbeat)
+        _ = try await executeAuthorized(request, kind: .heartbeat)
+    }
+
+    /// Sends [request] with the bearer; a 401 is retried once with a newer access token.
+    private func executeAuthorized(_ request: URLRequest, kind: CallKind) async throws -> Data {
+        func send(_ accessToken: String) async throws -> Data {
+            var request = request
+            request.setValue(Self.bearer(accessToken), forHTTPHeaderField: Self.headerAuthorization)
+            request.setValue(config.renewalCredential, forHTTPHeaderField: Self.headerRenewalCredential)
+            return try await execute(request, kind: kind)
+        }
+        let accessToken = config.authorization()
+        do {
+            return try await send(accessToken)
+        } catch DrmPlaybackError.expired {
+            guard let fresh = await config.refreshAuthorization(), !fresh.isEmpty, fresh != accessToken else {
+                throw DrmPlaybackError.expired
+            }
+            return try await send(fresh)
+        }
     }
 
     static func bearer(_ accessToken: String) -> String {

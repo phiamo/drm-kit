@@ -66,6 +66,7 @@ public final class AppWidevineSession implements AudioDrmSession, VideoDrmSessio
       drm.getString("playbackSessionId"),
       drm.getString("renewalCredential"),
       () -> Auth.currentAccessToken(),                 // read on every request
+      () -> Auth.refreshAccessTokenBlocking(),         // once after a 401; null = no newer token
       StreamLimits.from(drm.getJSObject("streamLimit")) // mode + renewal/heartbeat intervals
     );
     session = new WidevineSession(config, new WidevineLicenseClient(config),
@@ -81,6 +82,7 @@ public final class AppWidevineSession implements AudioDrmSession, VideoDrmSessio
   }
   @Override public DrmSessionManager getDrmSessionManager() { return drmSessionManager; }
   @Override public void start() { session.start(); }       // starts renewal / heartbeat timers
+  @Override public void setPlaying(boolean playing) { session.setPlaying(playing); }
   @Override public void release() { session.release(); }   // leave the DrmSessionManager to ExoPlayer
 }
 ```
@@ -94,7 +96,16 @@ AudioDrm.setProvider(AppWidevineSession::new);
 VideoDrm.setProvider(AppWidevineSession::new);
 ```
 
-Errors reach the plugins as one of `blockedByStreamLimit`, `notEntitled`, `offlineDeviceLimit`, `expired`, `network` or `unknown` (`DrmPlaybackError`). Don't auto-retry `blockedByStreamLimit`. The token getter is called for every request, so a token your app refreshes also reaches long sessions. drm-kit never refreshes tokens itself (breaking change in 0.3.0).
+Errors reach the plugins as one of `blockedByStreamLimit`, `notEntitled`, `offlineDeviceLimit`, `expired`, `network` or `unknown` (`DrmPlaybackError`). Don't auto-retry `blockedByStreamLimit`. The token getter is called for every request, so a token your app refreshes also reaches long sessions.
+
+When the API answers 401, drm-kit calls `refreshAuthorization` once and repeats the request if it returns a different, non-empty token. Otherwise the session ends with `expired`. drm-kit holds no SSO credentials itself.
+
+Report play and pause through `setPlaying` (both plugins do this through their session interface). Buffering counts as playing.
+
+- **iOS** stops renewals and heartbeats after 10 minutes of pause and makes up for them at once on play.
+- **Android** keeps them running during pause, because ExoPlayer fails when it resumes on an expired key. After a sleep that delayed the timers, it renews at once on play.
+
+`refreshAuthorization` and `setPlaying` are new in 0.5.0; `refreshAuthorization` is a required `Config` argument.
 
 ### iOS (FairPlay)
 
@@ -113,6 +124,7 @@ let config = FairPlaySession.Config(
     playbackSessionId: drm.playbackSessionId,
     renewalCredential: drm.renewalCredential,
     authorization: { Auth.currentAccessToken() },       // read on every request
+    refreshAuthorization: { await Auth.refreshAccessToken() }, // once after a 401; nil = no newer token
     streamLimit: StreamLimit(mode: drm.streamLimit.mode,
                              renewalIntervalSeconds: drm.streamLimit.renewalIntervalSeconds,
                              heartbeatIntervalSeconds: drm.streamLimit.heartbeatIntervalSeconds)
@@ -122,6 +134,7 @@ let asset = AVURLAsset(url: manifestUrl)
 session.addContentKeyRecipient(asset)  // before the player item loads
 player.replaceCurrentItem(with: AVPlayerItem(asset: asset))
 session.start()                        // renewal / heartbeat timers
+session.setPlaying(true)               // on every play / pause change
 // … on teardown:
 session.release()
 ```

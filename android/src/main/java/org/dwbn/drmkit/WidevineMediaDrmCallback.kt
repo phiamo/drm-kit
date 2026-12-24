@@ -51,6 +51,7 @@ class WidevineMediaDrmCallback(
             val token = client.fetchToken(DrmIdentifiers.toHex(kid))
             val license = client.acquireLicense(challenge, token)
             session.rememberChallenge(challenge)
+            session.markContact()
             MediaDrmCallback.Response(license)
         } catch (e: Exception) {
             val error = if (e is DrmKitException) e.error else DrmPlaybackError.unknown

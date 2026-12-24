@@ -22,10 +22,8 @@ class WidevineLicenseClient @JvmOverloads constructor(
         val request = Request.Builder()
             .url(url)
             .get()
-            .header(HEADER_AUTHORIZATION, bearer(config.authorization()))
-            .header(HEADER_RENEWAL_CREDENTIAL, config.renewalCredential)
             .build()
-        return execute(request, CallKind.TOKEN) { body ->
+        return executeAuthorized(request, CallKind.TOKEN) { body ->
             val token = JSONObject(String(body, Charsets.UTF_8)).optString("token")
             if (token.isNullOrEmpty()) {
                 throw DrmKitException(DrmPlaybackError.unknown)
@@ -43,10 +41,29 @@ class WidevineLicenseClient @JvmOverloads constructor(
         val request = Request.Builder()
             .url(DrmHttp.parseUrl(config.heartbeatUrl))
             .post(ByteArray(0).toRequestBody(null))
-            .header(HEADER_AUTHORIZATION, bearer(config.authorization()))
-            .header(HEADER_RENEWAL_CREDENTIAL, config.renewalCredential)
             .build()
-        execute(request, CallKind.HEARTBEAT) { }
+        executeAuthorized(request, CallKind.HEARTBEAT) { }
+    }
+
+    /** Sends [request] with the bearer; a 401 is retried once with a newer access token. */
+    private fun <T> executeAuthorized(request: Request, kind: CallKind, read: (ByteArray) -> T): T {
+        fun send(accessToken: String): T = execute(
+            request.newBuilder()
+                .header(HEADER_AUTHORIZATION, bearer(accessToken))
+                .header(HEADER_RENEWAL_CREDENTIAL, config.renewalCredential)
+                .build(),
+            kind,
+            read,
+        )
+        val accessToken = config.authorization()
+        return try {
+            send(accessToken)
+        } catch (e: DrmKitException) {
+            if (e.error != DrmPlaybackError.expired) throw e
+            val fresh = config.refreshAuthorization()
+            if (fresh.isNullOrEmpty() || fresh == accessToken) throw e
+            send(fresh)
+        }
     }
 
     fun provision(url: String, signedRequest: ByteArray): ByteArray =

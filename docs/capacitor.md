@@ -6,7 +6,7 @@ This page is the Capacitor copy-paste for that host layer. For a non-Capacitor `
 
 Replace the URL builders with your API. Placeholders here are `{apiBase}/your/token` and `{apiBase}/your/sessions/{id}/heartbeat`. myrecordings uses `/api/v2/assets/{slug}/drm-token` and `/api/v2/playback-sessions/{id}/heartbeat`.
 
-drm-kit does not refresh SSO. Read the bearer on every request (`authorization: { DrmHost.getAccessToken() }`).
+drm-kit does not refresh SSO itself. It reads the bearer on every request (`authorization`) and asks the host for a newer one once after a 401 (`refreshAuthorization`). The tokens live in your web layer, so the host asks JS: see [Token refresh after a 401](#token-refresh-after-a-401).
 
 ## 1. DrmHost holder
 
@@ -126,7 +126,7 @@ public final class DrmHost {
 
 ## 2. DrmHost Capacitor plugin
 
-JS cannot see native statics. A local 3-method plugin (`DrmHost`) pushes token, slug, and API base from your web layer.
+JS cannot see native statics. A local plugin (`DrmHost`) pushes token, slug, and API base from your web layer.
 
 Do **not** add this to `CapApp-SPM` — Capacitor regenerates that package. Put the Swift/Java files in the **App** target and register them yourself.
 
@@ -256,6 +256,151 @@ public class MainActivity extends BridgeActivity {
 }
 ```
 
+### Token refresh after a 401
+
+A renewal can hit an expired access token, e.g. after a long pause. Native then fires `authorizationRequested`, and JS answers with a valid token (or an empty one). Add this to the classes above.
+
+```typescript
+// DrmHostPlugin interface:
+//   answerAuthorizationRequest(options: { token: string }): Promise<void>;
+//   addListener(event: 'authorizationRequested', listener: () => void): Promise<PluginListenerHandle>;
+
+// Call once at app start.
+export async function answerDrmHostAuthorizationRequests(getValidToken: () => Promise<string | null>): Promise<void> {
+  if (!isNative()) return;
+  await DrmHost.addListener('authorizationRequested', async () => {
+    const token = await getValidToken().catch(() => null);
+    await DrmHost.answerAuthorizationRequest({ token: token ?? '' });
+  });
+}
+```
+
+```swift
+// DrmHost
+private static var authorizationRequester: (() -> Void)?
+private static var authorizationWaiters: [UUID: CheckedContinuation<String?, Never>] = [:]
+
+public static func setAuthorizationRequester(_ requester: (() -> Void)?) {
+    lock.lock()
+    authorizationRequester = requester
+    lock.unlock()
+}
+
+public static func refreshAuthorization(timeout: TimeInterval = 15) async -> String? {
+    await withCheckedContinuation { continuation in
+        let id = UUID()
+        lock.lock()
+        guard let requester = authorizationRequester else {
+            lock.unlock()
+            continuation.resume(returning: nil)
+            return
+        }
+        let isFirst = authorizationWaiters.isEmpty
+        authorizationWaiters[id] = continuation
+        lock.unlock()
+        if isFirst { requester() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+            lock.lock()
+            let waiter = authorizationWaiters.removeValue(forKey: id)
+            lock.unlock()
+            waiter?.resume(returning: nil)
+        }
+    }
+}
+
+public static func answerAuthorizationRequest(_ token: String?) {
+    setAuthorization(token)
+    lock.lock()
+    let waiters = authorizationWaiters.values
+    authorizationWaiters = [:]
+    lock.unlock()
+    let answer = token.flatMap { $0.isEmpty ? nil : $0 }
+    waiters.forEach { $0.resume(returning: answer) }
+}
+
+// DrmHostPlugin; also add answerAuthorizationRequest to pluginMethods
+override public func load() {
+    DrmHost.setAuthorizationRequester { [weak self] in
+        self?.notifyListeners("authorizationRequested", data: nil)
+    }
+}
+
+@objc func answerAuthorizationRequest(_ call: CAPPluginCall) {
+    DrmHost.answerAuthorizationRequest(call.getString("token", ""))
+    call.resolve()
+}
+```
+
+```java
+// DrmHost
+private static final Object AUTHORIZATION_LOCK = new Object();
+private static Runnable authorizationRequester;
+private static CompletableFuture<String> pendingAuthorization;
+
+public static void setAuthorizationRequester(Runnable requester) {
+  synchronized (AUTHORIZATION_LOCK) {
+    authorizationRequester = requester;
+  }
+}
+
+/** Blocks until JS answers. drm-kit calls it from its background threads. */
+public static String refreshAuthorization() {
+  CompletableFuture<String> pending;
+  Runnable requester = null;
+  synchronized (AUTHORIZATION_LOCK) {
+    if (authorizationRequester == null) {
+      return null;
+    }
+    if (pendingAuthorization == null) {
+      pendingAuthorization = new CompletableFuture<>();
+      requester = authorizationRequester;
+    }
+    pending = pendingAuthorization;
+  }
+  if (requester != null) {
+    requester.run();
+  }
+  try {
+    return pending.get(15, TimeUnit.SECONDS);
+  } catch (InterruptedException e) {
+    Thread.currentThread().interrupt();
+    return null;
+  } catch (ExecutionException | TimeoutException e) {
+    return null;
+  } finally {
+    synchronized (AUTHORIZATION_LOCK) {
+      if (pendingAuthorization == pending) {
+        pendingAuthorization = null;
+      }
+    }
+  }
+}
+
+public static void answerAuthorizationRequest(String token) {
+  setAuthorization(token);
+  CompletableFuture<String> pending;
+  synchronized (AUTHORIZATION_LOCK) {
+    pending = pendingAuthorization;
+    pendingAuthorization = null;
+  }
+  if (pending != null) {
+    pending.complete(token == null || token.isEmpty() ? null : token);
+  }
+}
+
+// DrmHostPlugin
+@Override
+public void load() {
+  DrmHost.setAuthorizationRequester(() -> notifyListeners("authorizationRequested", new JSObject()));
+}
+
+@PluginMethod
+public void answerAuthorizationRequest(PluginCall call) {
+  DrmHost.answerAuthorizationRequest(call.getString("token", ""));
+  call.resolve();
+}
+```
+
 ## 3. iOS — `MyFairPlaySession`
 
 Implements both plugins' protocols by wrapping drm-kit's `FairPlaySession`. `open` needs two overloads (one return type per protocol) — Swift will not accept a single covariant-return method for `VideoDrmProvider` and `AudioDrmProvider`.
@@ -300,6 +445,7 @@ public final class MyFairPlaySession: VideoDrmSession, AudioDrmSession {
             playbackSessionId: playbackSessionId,
             renewalCredential: Self.string(drm, "renewalCredential"),
             authorization: { DrmHost.getAccessToken() },
+            refreshAuthorization: { await DrmHost.refreshAuthorization() },
             streamLimit: Self.parseStreamLimit(drm)
         )
         self.session = FairPlaySession(config: config) { error in
@@ -313,6 +459,10 @@ public final class MyFairPlaySession: VideoDrmSession, AudioDrmSession {
 
     public func start() {
         session?.start()
+    }
+
+    public func setPlaying(_ playing: Bool) {
+        session?.setPlaying(playing)
     }
 
     public func release() {
@@ -392,6 +542,7 @@ public final class AppWidevineSession implements AudioDrmSession, VideoDrmSessio
       playbackSessionId,
       string(drm, "renewalCredential"),
       AppWidevineSession::currentAccessToken,
+      DrmHost::refreshAuthorization,
       parseStreamLimit(drm)
     );
     this.session = new WidevineSession(
@@ -427,6 +578,13 @@ public final class AppWidevineSession implements AudioDrmSession, VideoDrmSessio
   public void start() {
     if (session != null) {
       session.start();
+    }
+  }
+
+  @Override
+  public void setPlaying(boolean playing) {
+    if (session != null) {
+      session.setPlaying(playing);
     }
   }
 

@@ -55,6 +55,7 @@ class WidevineLicenseClientTest {
             playbackSessionId = "sess-1",
             renewalCredential = "cred",
             authorization = { "tok" },
+            refreshAuthorization = { null },
             streamLimit = StreamLimit(StreamLimit.MODE_NONE, 0, 0),
         )
         try {
@@ -97,6 +98,7 @@ class WidevineLicenseClientTest {
             playbackSessionId = "sess-1",
             renewalCredential = "cred",
             authorization = accessToken,
+            refreshAuthorization = { null },
             streamLimit = StreamLimit(StreamLimit.MODE_NONE, 0, 0),
         )
         return WidevineLicenseClient(config)

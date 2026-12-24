@@ -208,6 +208,36 @@ final class FairPlaySessionTests: XCTestCase {
         XCTAssertEqual(["Bearer first", "Bearer second"], tokens.map { $0.header("Authorization") })
     }
 
+    func testToken401IsRetriedOnceWithTheRefreshedAccessToken() async {
+        enqueueCertificate()
+        StubURLProtocol.enqueue("/drm-token", .http(401))
+        enqueueToken("token")
+        enqueueLicense("ckc")
+        var refreshes = 0
+        let session = makeSession(.none, refreshAuthorization: { refreshes += 1; return "refreshed" })
+        let request = FakeKeyRequest(Self.skd)
+        await session.handle(request)
+        XCTAssertNotNil(request.ckc)
+        let tokens = StubURLProtocol.requests.filter { $0.url.path == "/drm-token" }
+        XCTAssertEqual(["Bearer access-token", "Bearer refreshed"], tokens.map { $0.header("Authorization") })
+        XCTAssertEqual(1, refreshes)
+        XCTAssertTrue(recordedErrors.isEmpty)
+    }
+
+    func testToken401IsExpiredWhenTheRefreshedTokenIsRejectedOrUnchanged() async {
+        for (refreshed, requests) in [("refreshed", 2), ("access-token", 1), ("", 1)] {
+            StubURLProtocol.reset()
+            errors = []
+            enqueueCertificate()
+            for _ in 0..<requests { StubURLProtocol.enqueue("/drm-token", .http(401)) }
+            let session = makeSession(.none, refreshAuthorization: { refreshed })
+            await session.handle(FakeKeyRequest(Self.skd))
+            XCTAssertEqual([.expired], recordedErrors, refreshed)
+            XCTAssertEqual(requests, session.client.requestCounts.token, refreshed)
+            XCTAssertTrue(session.isReleased)
+        }
+    }
+
     // MARK: License errors
 
     func testLicenseCslDenyIsBlockedByStreamLimitTerminal() async {
@@ -295,6 +325,77 @@ final class FairPlaySessionTests: XCTestCase {
         XCTAssertEqual(4, FairPlaySession.firstRenewalDelaySeconds(7))
         XCTAssertEqual(1, FairPlaySession.firstRenewalDelaySeconds(1))
         XCTAssertEqual(1, FairPlaySession.firstRenewalDelaySeconds(0))
+    }
+
+    // MARK: Pause
+
+    func testRenewalStopsAfterThePauseGraceAndPlayRenewsAtOnce() async {
+        enqueueCertificate()
+        enqueueToken("token")
+        enqueueLicense("ckc")
+        let scheduler = FakeScheduler()
+        let session = makeSession(StreamLimit(mode: StreamLimit.modeAxinomCsl, renewalIntervalSeconds: 300, heartbeatIntervalSeconds: 0), scheduler: scheduler)
+        var clock: TimeInterval = 0
+        var renewed = 0
+        session.now = { clock }
+        session.renewer = { _ in renewed += 1 }
+        session.start()
+        await session.handle(FakeKeyRequest(Self.skd))
+
+        session.setPlaying(false)
+        clock = 599
+        session.setPlaying(false)
+        await scheduler.runPending()
+        XCTAssertEqual(1, renewed)
+        clock = 600
+        await scheduler.runPending()
+        XCTAssertEqual(1, renewed)
+
+        session.setPlaying(true)
+        XCTAssertEqual(2, renewed)
+        session.setPlaying(true)
+        XCTAssertEqual(2, renewed)
+        await scheduler.runPending()
+        XCTAssertEqual(3, renewed)
+    }
+
+    func testPlayAfterAShortPauseDoesNotRenew() async {
+        enqueueCertificate()
+        enqueueToken("token")
+        enqueueLicense("ckc")
+        let session = makeSession(StreamLimit(mode: StreamLimit.modeAxinomCsl, renewalIntervalSeconds: 300, heartbeatIntervalSeconds: 0))
+        var clock: TimeInterval = 0
+        var renewed = 0
+        session.now = { clock }
+        session.renewer = { _ in renewed += 1 }
+        session.start()
+        await session.handle(FakeKeyRequest(Self.skd))
+        session.setPlaying(false)
+        clock = 209
+        session.setPlaying(true)
+        XCTAssertEqual(0, renewed)
+
+        session.setPlaying(false)
+        session.release()
+        clock = 5000
+        session.setPlaying(true)
+        XCTAssertEqual(0, renewed)
+    }
+
+    func testHeartbeatStopsAfterThePauseGrace() async {
+        StubURLProtocol.enqueue("/playback-sessions/sess-1/heartbeat", .http(204))
+        let scheduler = FakeScheduler()
+        let session = makeSession(StreamLimit(mode: StreamLimit.modeAppHeartbeat, renewalIntervalSeconds: 0, heartbeatIntervalSeconds: 30), scheduler: scheduler)
+        var clock: TimeInterval = 0
+        session.now = { clock }
+        session.start()
+        session.setPlaying(false)
+        clock = 30
+        await scheduler.runPending()
+        clock = 600
+        await scheduler.runPending()
+        XCTAssertEqual(1, session.client.requestCounts.heartbeat)
+        XCTAssertTrue(recordedErrors.isEmpty)
     }
 
     // MARK: Heartbeat
@@ -398,7 +499,8 @@ final class FairPlaySessionTests: XCTestCase {
         _ limit: StreamLimit,
         scheduler: FakeScheduler = FakeScheduler(),
         form: FairPlaySession.ContentIdentifierForm = .keyUri,
-        authorization: @escaping () -> String = { "access-token" }
+        authorization: @escaping () -> String = { "access-token" },
+        refreshAuthorization: @escaping () async -> String? = { nil }
     ) -> FairPlaySession {
         let config = FairPlaySession.Config(
             tokenUrl: "https://api.test/drm-token?slug=test-1",
@@ -408,6 +510,7 @@ final class FairPlaySessionTests: XCTestCase {
             playbackSessionId: "sess-1",
             renewalCredential: "renew-cred",
             authorization: authorization,
+            refreshAuthorization: refreshAuthorization,
             streamLimit: limit,
             contentIdentifierForm: form
         )
