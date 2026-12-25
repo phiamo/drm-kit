@@ -28,13 +28,10 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          # Floor iOS 15 (iPhone 7, 15.8.5): Apple no longer serves the iOS 15 simulator runtime for
-          # download, so CI builds against the iOS 15 deployment target; run tests on the device.
+          # Two jobs only: queued matrix cells are cancelled after ~15m even with
+          # max-parallel: 1. Floor iOS 15 is build-only (no simulator runtime).
           - { ios: '15', runner: macos-15, xcode: 'latest-stable', build_only: true }
-          - { ios: '16', runner: macos-15, xcode: 'latest-stable' }
-          - { ios: '17', runner: macos-15, xcode: 'latest-stable' }
           - { ios: '18', runner: macos-15, xcode: 'latest-stable' }
-          - { ios: '26', runner: macos-15, xcode: 'latest-stable' }
     steps:
       - uses: actions/checkout@v5
       - uses: maxim-lobanov/setup-xcode@v1
