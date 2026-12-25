@@ -25,6 +25,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           # Floor iOS 15 (iPhone 7, 15.8.5): Apple no longer serves the iOS 15 simulator runtime for
